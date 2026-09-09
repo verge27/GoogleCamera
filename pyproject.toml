@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77,<83"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "googlecamera-planner"
+version = "0.1.0"
+description = "Camera-location awareness and route comparison"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = ["requests>=2.32.5,<3", "numpy>=1.26,<3", "scipy>=1.11,<2"]
+
+[project.scripts]
+googlecamera = "route_planner:main"
+googlecamera-update = "update_db:main"
+
+[tool.setuptools]
+py-modules = ["route_planner", "routes_api", "camera_db", "spatial_index", "geo_utils", "config", "update_db"]

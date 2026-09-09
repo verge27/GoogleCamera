@@ -12,6 +12,9 @@ import os
 import json
 import logging
 import argparse
+import math
+import sys
+from xml.sax.saxutils import escape
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -22,7 +25,7 @@ import numpy as np
 from config import Config
 from camera_db import CameraDatabase, SpeedCamera
 from spatial_index import CameraIndex
-from geo_utils import haversine_m
+from geo_utils import haversine_m, bearing_deg
 
 log = logging.getLogger(__name__)
 
@@ -35,39 +38,29 @@ GOOGLE_GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
 # ---------------------------------------------------------------------------
 
 def decode_polyline(encoded: str) -> list[tuple[float, float]]:
-    """Decode Google's encoded polyline into list of (lat, lon) tuples."""
-    points = []
-    index = 0
-    lat = 0
-    lng = 0
-
+    """Decode a bounded Google polyline, rejecting truncated or invalid input."""
+    if not isinstance(encoded, str):
+        raise ValueError("Polyline must be text")
+    points, index, coordinates = [], 0, [0, 0]
     while index < len(encoded):
-        # Decode latitude
-        shift = 0
-        result = 0
-        while True:
-            b = ord(encoded[index]) - 63
-            index += 1
-            result |= (b & 0x1F) << shift
-            shift += 5
-            if b < 0x20:
-                break
-        lat += (~(result >> 1) if (result & 1) else (result >> 1))
-
-        # Decode longitude
-        shift = 0
-        result = 0
-        while True:
-            b = ord(encoded[index]) - 63
-            index += 1
-            result |= (b & 0x1F) << shift
-            shift += 5
-            if b < 0x20:
-                break
-        lng += (~(result >> 1) if (result & 1) else (result >> 1))
-
-        points.append((lat / 1e5, lng / 1e5))
-
+        for axis in range(2):
+            value, shift = 0, 0
+            while True:
+                if index >= len(encoded) or shift > 30:
+                    raise ValueError("Truncated or oversized polyline coordinate")
+                byte = ord(encoded[index]) - 63
+                index += 1
+                if not 0 <= byte <= 63:
+                    raise ValueError("Invalid polyline character")
+                value |= (byte & 31) << shift
+                shift += 5
+                if byte < 32:
+                    break
+            coordinates[axis] += ~(value >> 1) if value & 1 else value >> 1
+        lat, lon = coordinates[0] / 1e5, coordinates[1] / 1e5
+        if not -90 <= lat <= 90 or not -180 <= lon <= 180:
+            raise ValueError("Polyline coordinate outside latitude/longitude bounds")
+        points.append((lat, lon))
     return points
 
 
@@ -109,42 +102,49 @@ class ScoredRoute:
         return sum(1 for h in self.camera_hits if h.camera.camera_type == "average")
 
 
-def score_route(
-    polyline_points: list[tuple[float, float]],
-    camera_index: CameraIndex,
-    proximity_m: float = 100.0,
-    sample_interval: int = 3,
-) -> list[CameraHit]:
+def _along(start, heading, angle):
+    phi, lam = map(math.radians, start)
+    new_phi = math.asin(max(-1, min(1, math.sin(phi) * math.cos(angle)
+                                  + math.cos(phi) * math.sin(angle) * math.cos(heading))))
+    new_lam = lam + math.atan2(math.sin(heading) * math.sin(angle) * math.cos(phi),
+                              math.cos(angle) - math.sin(phi) * math.sin(new_phi))
+    return math.degrees(new_phi), (math.degrees(new_lam) + 180) % 360 - 180
+
+
+def score_route(polyline_points, camera_index, proximity_m=100.0, sample_interval=3):
+    """Distance to every great-circle segment, not just sparse route vertices.
+
+    sample_interval remains accepted for compatibility but no longer skips geometry.
+    Proximity is geographic, not proof of the same carriageway or enforcement direction.
     """
-    Walk along a decoded route polyline and find cameras within proximity.
-
-    Args:
-        polyline_points: Decoded route as (lat, lon) tuples
-        camera_index: Spatial index of cameras
-        proximity_m: How close a camera must be to the route to count
-        sample_interval: Check every Nth point (performance tuning)
-
-    Returns:
-        Deduplicated list of CameraHit objects
-    """
-    seen_cameras: set[tuple[float, float]] = set()
-    hits: list[CameraHit] = []
-
-    for i in range(0, len(polyline_points), sample_interval):
-        lat, lon = polyline_points[i]
-        nearby = camera_index.query_radius(lat, lon, radius_m=proximity_m)
-
-        for cam, dist in nearby:
-            cam_key = (round(cam.lat, 6), round(cam.lon, 6))
-            if cam_key not in seen_cameras:
-                seen_cameras.add(cam_key)
-                hits.append(CameraHit(
-                    camera=cam,
-                    distance_to_route_m=dist,
-                    nearest_route_point=(lat, lon),
-                ))
-
-    return hits
+    if isinstance(sample_interval, bool) or not isinstance(sample_interval, int) or sample_interval < 1:
+        raise ValueError("sample_interval must be a positive integer")
+    if not math.isfinite(proximity_m) or proximity_m <= 0:
+        raise ValueError("proximity_m must be finite and positive")
+    for lat, lon in polyline_points:
+        if not math.isfinite(lat) or not math.isfinite(lon) or not -90 <= lat <= 90 or not -180 <= lon <= 180:
+            raise ValueError("Invalid route coordinate")
+    if not polyline_points:
+        return []
+    hits = {}
+    segments = list(zip(polyline_points, polyline_points[1:])) or [(polyline_points[0], polyline_points[0])]
+    radius = 6_371_000
+    for start, end in segments:
+        length = haversine_m(*start, *end)
+        if length >= math.pi * radius - 1:
+            raise ValueError("Antipodal segment has no unique route")
+        heading = math.radians(bearing_deg(*start, *end))
+        midpoint = _along(start, heading, length / radius / 2)
+        for cam, _ in camera_index.query_radius(*midpoint, radius_m=length / 2 + proximity_m):
+            delta = haversine_m(*start, cam.lat, cam.lon) / radius
+            theta = math.radians(bearing_deg(*start, cam.lat, cam.lon)) - heading
+            along = math.atan2(math.sin(delta) * math.cos(theta), math.cos(delta))
+            closest = _along(start, heading, min(length / radius, max(0.0, along)))
+            distance = haversine_m(*closest, cam.lat, cam.lon)
+            key = (cam.source, cam.osm_id, cam.lat, cam.lon, cam.camera_type, cam.direction)
+            if distance <= proximity_m and (key not in hits or distance < hits[key].distance_to_route_m):
+                hits[key] = CameraHit(cam, distance, closest)
+    return list(hits.values())
 
 
 def compute_weighted_score(hits: list[CameraHit]) -> float:
@@ -198,6 +198,7 @@ def fetch_routes(
     alternatives: bool = True,
     avoid: str = "",
     departure_time: str = "now",
+    backend: str = "routes",
 ) -> list[dict]:
     """
     Fetch routes from Google Directions API.
@@ -213,6 +214,11 @@ def fetch_routes(
     Returns:
         List of route dicts from Google API
     """
+    if backend == "routes":
+        from routes_api import fetch_routes as fetch_current
+        return fetch_current(origin, destination, api_key, alternatives, avoid, departure_time)
+    if backend != "legacy":
+        raise ValueError("backend must be routes or legacy")
     params = {
         "origin": origin,
         "destination": destination,
@@ -222,7 +228,7 @@ def fetch_routes(
         "units": "imperial",
     }
     if avoid:
-        params["avoid"] = avoid
+        params["avoid"] = avoid.replace(',', '|')
 
     log.info(f"Fetching routes: {origin} → {destination}")
 
@@ -262,6 +268,7 @@ def analyse_routes(
     api_key: str,
     proximity_m: float = 100.0,
     avoid: str = "",
+    backend: str = "routes",
 ) -> list[ScoredRoute]:
     """
     Full pipeline: fetch routes, score each by camera exposure, rank.
@@ -269,16 +276,15 @@ def analyse_routes(
     """
     routes = fetch_routes(
         origin, destination, api_key,
-        alternatives=True, avoid=avoid,
+        alternatives=True, avoid=avoid, backend=backend,
     )
 
     scored = []
     for i, route in enumerate(routes):
         # Extract route summary
-        leg = route["legs"][0]
         summary = route.get("summary", f"Route {i+1}")
-        distance_km = leg["distance"]["value"] / 1000
-        duration_min = leg["duration"]["value"] / 60
+        distance_km = sum(leg["distance"]["value"] for leg in route["legs"]) / 1000
+        duration_min = sum(leg["duration"]["value"] for leg in route["legs"]) / 60
 
         # Decode the full polyline
         polyline_enc = route["overview_polyline"]["points"]
@@ -375,8 +381,8 @@ def export_cameras_kml(
         style = f"style_{cam.camera_type}" if cam.camera_type in type_styles else "style_unknown"
 
         lines.append('<Placemark>')
-        lines.append(f'  <name>{cam.camera_type} — {limit_str}</name>')
-        lines.append(f'  <description>{road} | {cam.source} | {cam.camera_type}</description>')
+        lines.append(f'  <name>{escape(cam.camera_type)} — {limit_str}</name>')
+        lines.append(f'  <description>{escape(road)} | {escape(cam.source)} | {escape(cam.camera_type)}</description>')
         lines.append(f'  <styleUrl>#{style}</styleUrl>')
         lines.append('  <Point>')
         lines.append(f'    <coordinates>{cam.lon},{cam.lat},0</coordinates>')
@@ -387,7 +393,7 @@ def export_cameras_kml(
     lines.append('</kml>')
 
     Path(output).parent.mkdir(parents=True, exist_ok=True)
-    with open(output, "w") as f:
+    with open(output, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
     log.info(f"Exported {len(cameras)} cameras to KML: {output}")
@@ -477,9 +483,13 @@ Examples:
     parser.add_argument("--export-kml", action="store_true",
                         help="Export camera overlay KML for Google My Maps")
     parser.add_argument("--open-maps", action="store_true",
-                        help="Print Google Maps URL for recommended route")
+                        help="Print endpoints-only Maps link (may select a different route)")
     parser.add_argument("--json", action="store_true",
                         help="Output results as JSON")
+    parser.add_argument("--database", type=Path, default=Path("data/cameras.json"),
+                        help="CameraKit-compatible JSON database")
+    parser.add_argument("--api", choices=['routes', 'legacy'], default='routes',
+                        help="Google API (default: current Routes API)")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -489,12 +499,15 @@ Examples:
     )
 
     config = Config()
+    config.db.db_path = args.database
+    if not args.export_kml and (not args.origin or not args.destination):
+        parser.error("origin and destination are required unless exporting KML")
 
     # Load camera database
     db = CameraDatabase.load(config.db.db_path)
     if not db:
         log.error("No camera database found. Run: python update_db.py --force")
-        return
+        return 1
 
     log.info(f"Loaded {len(db.cameras)} cameras")
     camera_index = CameraIndex(db.cameras)
@@ -513,16 +526,17 @@ Examples:
         parser.print_help()
         return
 
-    api_key = get_api_key()
-
-    scored = analyse_routes(
-        args.origin,
-        args.destination,
-        camera_index,
-        api_key,
-        proximity_m=args.proximity,
-        avoid=args.avoid,
-    )
+    try:
+        api_key = get_api_key()
+        scored = analyse_routes(args.origin, args.destination, camera_index, api_key,
+                                proximity_m=args.proximity, avoid=args.avoid, backend=args.api)
+    except (ValueError, requests.RequestException):
+        # Requests exceptions can include the key-bearing legacy URL. Do not log them.
+        log.error("Route request failed. Check credentials, API access and route inputs; no route was produced.")
+        return 1
+    if not scored:
+        log.error("No routes returned; no recommendation available")
+        return 1
 
     if args.json:
         output = []
@@ -554,9 +568,9 @@ Examples:
     if args.open_maps and scored:
         best = scored[0]
         url = generate_google_maps_url(args.origin, args.destination)
-        print(f"\nGoogle Maps URL (recommended route):")
+        print("\nGoogle Maps URL (endpoints only; Maps may choose a different route):")
         print(url)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
